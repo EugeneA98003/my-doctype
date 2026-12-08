@@ -164,6 +164,11 @@
       border-color: var(--accent-primary);
     }
 
+    button:disabled {
+      opacity: 0.45;
+      cursor: default;
+    }
+
     .btn-icon-only {
       padding: 5px 7px;
       min-width: 30px;
@@ -842,6 +847,9 @@
     const paneResizer = document.getElementById('paneResizer');
     const viewModeSelect = document.getElementById('viewMode');
 
+    const btnUndo = document.getElementById('btnUndo');
+    const btnRedo = document.getElementById('btnRedo');
+
     const btnInspect = document.getElementById('btnInspect');
     const inspectLabel = document.getElementById('inspectLabel');
 
@@ -875,6 +883,94 @@
     let activeColorTarget = null;
     let lastPointerCoords = { x: 200, y: 200 };
     let inspectMode = false;
+    let lastLineCount = -1;
+
+    /* ==========================================================================
+       СТЕК ІСТОРІЇ UNDO / REDO
+       ========================================================================== */
+    const undoStack = [];
+    const redoStack = [];
+    const MAX_HISTORY = 80;
+    let isApplyingHistory = false;
+    let lastHistoryPushTime = 0;
+
+    function captureEditorState() {
+      return {
+        value: codeInput.value,
+        selectionStart: codeInput.selectionStart,
+        selectionEnd: codeInput.selectionEnd,
+        scrollTop: codeInput.scrollTop,
+        scrollLeft: codeInput.scrollLeft
+      };
+    }
+
+    function updateHistoryButtons() {
+      btnUndo.disabled = undoStack.length <= 1;
+      btnRedo.disabled = redoStack.length === 0;
+    }
+
+    function recordHistory(immediate = false) {
+      if (isApplyingHistory) return;
+      const now = Date.now();
+      const prev = undoStack[undoStack.length - 1];
+      if (prev && prev.value === codeInput.value) {
+        updateHistoryButtons();
+        return;
+      }
+
+      if (!immediate && now - lastHistoryPushTime < 350 && undoStack.length > 1) {
+        undoStack[undoStack.length - 1] = captureEditorState();
+        lastHistoryPushTime = now;
+        updateHistoryButtons();
+        return;
+      }
+
+      undoStack.push(captureEditorState());
+      if (undoStack.length > MAX_HISTORY) {
+        undoStack.shift();
+      }
+      redoStack.length = 0;
+      lastHistoryPushTime = now;
+      updateHistoryButtons();
+    }
+
+    function applyHistorySnapshot(snapshot) {
+      if (!snapshot) return;
+      isApplyingHistory = true;
+      codeInput.value = snapshot.value;
+      codeInput.focus({ preventScroll: true });
+      const maxPos = snapshot.value.length;
+      codeInput.setSelectionRange(
+        Math.min(snapshot.selectionStart, maxPos),
+        Math.min(snapshot.selectionEnd, maxPos)
+      );
+      updateEditorUI();
+      updateCursorPos();
+      updateSnippetButtonState();
+      codeInput.scrollTop = snapshot.scrollTop;
+      codeInput.scrollLeft = snapshot.scrollLeft;
+      codeHighlight.scrollTop = snapshot.scrollTop;
+      codeHighlight.scrollLeft = snapshot.scrollLeft;
+      lineNumbers.scrollTop = snapshot.scrollTop;
+      isApplyingHistory = false;
+      updateHistoryButtons();
+    }
+
+    function undoEditor() {
+      if (undoStack.length <= 1) return;
+      const current = undoStack.pop();
+      redoStack.push(current);
+      applyHistorySnapshot(undoStack[undoStack.length - 1]);
+      saveIndicator.textContent = 'Скасовано (Назад)';
+    }
+
+    function redoEditor() {
+      if (redoStack.length === 0) return;
+      const next = redoStack.pop();
+      undoStack.push(next);
+      applyHistorySnapshot(next);
+      saveIndicator.textContent = 'Повторено (Вперед)';
+    }
 
     const DEFAULT_TEMPLATE = `<!DOCTYPE html>
 <html lang="uk">
@@ -912,9 +1008,9 @@
 </head>
 <body>
   <div class="card">
-    <h2>Привіт, Євгене!</h2>
-    <p>Увімкни «Інспектор», наведи на текст або кнопку і клікни — фрагмент знайдеться зліва.</p>
-    <button onclick="alert('Застосунок працює!')">Перевірити кнопку</button>
+    <h2>Привіт!</h2>
+    <p>Можна почати з імпорту файла.</p>
+    <button onclick="alert('Застосунок працює!')">Перевірити застосунок</button>
   </div>
 </body>
 </html>`;
@@ -1165,7 +1261,12 @@
         const absEnd = absStart + match[0].length;
         if (pos >= absStart && pos <= absEnd) {
           const fullHex = match[0];
-          activeColorTarget = { textarea, start: absStart, end: absEnd };
+          activeColorTarget = {
+            textarea,
+            start: absStart,
+            end: absEnd,
+            alphaSuffix: fullHex.length === 9 ? fullHex.slice(7) : ''
+          };
           nativeColorPicker.value = normalizeHexTo6(fullHex);
           colorPopoverHex.textContent = fullHex;
 
@@ -1187,8 +1288,8 @@
 
     nativeColorPicker.addEventListener('input', (e) => {
       if (!activeColorTarget) return;
-      const newHex = e.target.value;
-      const { textarea, start, end } = activeColorTarget;
+      const { textarea, start, end, alphaSuffix } = activeColorTarget;
+      const newHex = e.target.value + (alphaSuffix || '');
       const savedScrollTop = textarea.scrollTop;
       const savedScrollLeft = textarea.scrollLeft;
 
@@ -1202,8 +1303,15 @@
 
       if (textarea === codeInput) {
         updateEditorUI();
+        recordHistory(false);
       } else {
         snippetHighlight.innerHTML = highlightCode(snippetInput.value);
+      }
+    });
+
+    nativeColorPicker.addEventListener('change', () => {
+      if (activeColorTarget && activeColorTarget.textarea === codeInput) {
+        recordHistory(true);
       }
     });
 
@@ -1380,9 +1488,8 @@
         .replace(/>/g, '&gt;');
     }
 
-    function highlightCode(rawCode) {
-      let text = escapeHtml(rawCode);
-
+    function highlightSegment(escapedText, mode) {
+      let text = escapedText;
       const placeholders = [];
       function saveToken(html) {
         const id = `___TOK_${placeholders.length}___`;
@@ -1390,39 +1497,75 @@
         return id;
       }
 
-      text = text.replace(/(&lt;!--[\s\S]*?--&gt;)/g, (m) =>
-        saveToken(`<span class="tok-comment">${m}</span>`)
-      );
+      if (mode === 'html') {
+        text = text.replace(/(&lt;!--[\s\S]*?--&gt;)/g, (m) =>
+          saveToken(`<span class="tok-comment">${m}</span>`)
+        );
+      } else {
+        text = text.replace(/(\/\*[\s\S]*?\*\/)/g, (m) =>
+          saveToken(`<span class="tok-comment">${m}</span>`)
+        );
+      }
 
-      text = text.replace(/(\/\*[\s\S]*?\*\/)/g, (m) =>
-        saveToken(`<span class="tok-comment">${m}</span>`)
-      );
-
-      text = text.replace(/(&quot;.*?&quot;|".*?"|'.*?')/g, (m) =>
+      text = text.replace(/("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')/g, (m) =>
         saveToken(`<span class="tok-str">${m}</span>`)
       );
 
-      text = text.replace(/(&lt;\/?[a-zA-Z0-9-]+)([\s\S]*?)(\/?&gt;)/g, (match, openTag, attrs, closeTag) => {
-        const coloredAttrs = attrs.replace(/([a-zA-Z0-9-:]+)(=)/g, '<span class="tok-attr">$1</span>$2');
-        return `<span class="tok-tag">${openTag}</span>${coloredAttrs}<span class="tok-tag">${closeTag}</span>`;
-      });
+      if (mode === 'html') {
+        text = text.replace(/(&lt;\/?[a-zA-Z][a-zA-Z0-9-]*)([\s\S]*?)(\/?&gt;)/g, (match, openTag, attrs, closeTag) => {
+          const coloredAttrs = attrs.replace(/([a-zA-Z0-9-:]+)(=)/g, '<span class="tok-attr">$1</span>$2');
+          return `<span class="tok-tag">${openTag}</span>${coloredAttrs}<span class="tok-tag">${closeTag}</span>`;
+        });
+      }
 
-      text = text.replace(/(^|[\s;{])([a-z-]+)(\s*:)/gm, '$1<span class="tok-css-prop">$2</span>$3');
+      if (mode === 'css') {
+        text = text.replace(/(^|[\s;{])([a-z-]+)(\s*:)/gm, '$1<span class="tok-css-prop">$2</span>$3');
+        text = text.replace(/(#[0-9a-fA-F]{3,8}\b|\b\d+(?:\.\d+)?(?:px|rem|em|%|vh|vw|s|ms)\b)/g,
+          '<span class="tok-css-val">$1</span>'
+        );
+      }
 
-      text = text.replace(/(#[0-9a-fA-F]{3,8}\b|\b\d+(?:\.\d+)?(?:px|rem|em|%|vh|vw|s|ms)\b)/g,
-        '<span class="tok-css-val">$1</span>'
-      );
+      if (mode === 'js') {
+        text = text.replace(/\b(const|let|var|function|return|if|else|for|while|document|window|true|false|null)\b/g,
+          '<span class="tok-js-kw">$1</span>'
+        );
+      }
 
-      text = text.replace(/\b(const|let|var|function|return|if|else|for|while|document|window|true|false|null)\b/g,
-        '<span class="tok-js-kw">$1</span>'
-      );
+      return text.replace(/___TOK_(\d+)___/g, (_, idx) => placeholders[Number(idx)]);
+    }
 
-      text = text.replace(/___TOK_(\d+)___/g, (_, idx) => placeholders[Number(idx)]);
+    function highlightCode(rawCode) {
+      const blockRegex = /(<script\b[^>]*>)([\s\S]*?)(<\/script>)|(<style\b[^>]*>)([\s\S]*?)(<\/style>)/gi;
+      let result = '';
+      let lastIndex = 0;
+      let match;
+
+      while ((match = blockRegex.exec(rawCode)) !== null) {
+        if (match.index > lastIndex) {
+          result += highlightSegment(escapeHtml(rawCode.slice(lastIndex, match.index)), 'html');
+        }
+
+        if (match[1]) {
+          result += highlightSegment(escapeHtml(match[1]), 'html');
+          result += highlightSegment(escapeHtml(match[2]), 'js');
+          result += highlightSegment(escapeHtml(match[3]), 'html');
+        } else {
+          result += highlightSegment(escapeHtml(match[4]), 'html');
+          result += highlightSegment(escapeHtml(match[5]), 'css');
+          result += highlightSegment(escapeHtml(match[6]), 'html');
+        }
+
+        lastIndex = blockRegex.lastIndex;
+      }
+
+      if (lastIndex < rawCode.length) {
+        result += highlightSegment(escapeHtml(rawCode.slice(lastIndex)), 'html');
+      }
 
       if (rawCode.endsWith('\n')) {
-        text += ' ';
+        result += ' ';
       }
-      return text;
+      return result;
     }
 
     /* ==========================================================================
@@ -1474,8 +1617,9 @@
       hideColorPopover();
       const editedChunk = snippetInput.value;
       const fullText = codeInput.value;
-
       const savedScrollTop = codeInput.scrollTop;
+
+      recordHistory(true);
 
       codeInput.value =
         fullText.slice(0, savedSelectionStart) +
@@ -1487,7 +1631,7 @@
       renderPreview();
 
       codeInput.focus({ preventScroll: true });
-      codeInput.setSelectionRange(savedSelectionStart, savedSelectionStart);
+      codeInput.setSelectionRange(savedSelectionStart, savedSelectionStart + editedChunk.length);
       codeInput.scrollTop = savedScrollTop;
       codeInput.scrollLeft = 0;
       codeHighlight.scrollTop = savedScrollTop;
@@ -1495,6 +1639,7 @@
       lineNumbers.scrollTop = savedScrollTop;
       updateCursorPos();
       updateSnippetButtonState();
+      recordHistory(true);
       saveIndicator.textContent = 'Фрагмент оновлено';
     }
 
@@ -1537,13 +1682,16 @@
       if (!file) return;
       const reader = new FileReader();
       reader.onload = (event) => {
+        recordHistory(true);
         codeInput.value = event.target.result;
         fileNameInput.value = file.name;
         anchorLine = null;
+        codeInput.setSelectionRange(0, 0);
         codeInput.scrollTop = 0;
         codeInput.scrollLeft = 0;
         updateEditorUI();
         renderPreview();
+        recordHistory(true);
         saveIndicator.textContent = `Імпортовано: ${file.name}`;
       };
       reader.onerror = () => {
@@ -1646,17 +1794,20 @@
 
       const lines = val.split('\n');
       const lineCount = lines.length;
-      const fragment = document.createDocumentFragment();
-      for (let i = 1; i <= lineCount; i++) {
-        const div = document.createElement('div');
-        div.className = 'line-num-item';
-        div.dataset.line = i;
-        div.title = `Клік — виділити рядок ${i} (Shift+Клік — діапазон)`;
-        div.textContent = i;
-        fragment.appendChild(div);
+      if (lineCount !== lastLineCount) {
+        const fragment = document.createDocumentFragment();
+        for (let i = 1; i <= lineCount; i++) {
+          const div = document.createElement('div');
+          div.className = 'line-num-item';
+          div.dataset.line = i;
+          div.title = `Клік — виділити рядок ${i} (Shift+Клік — діапазон)`;
+          div.textContent = i;
+          fragment.appendChild(div);
+        }
+        lineNumbers.innerHTML = '';
+        lineNumbers.appendChild(fragment);
+        lastLineCount = lineCount;
       }
-      lineNumbers.innerHTML = '';
-      lineNumbers.appendChild(fragment);
 
       statsLines.textContent = `Рядків: ${lineCount}`;
       statsChars.textContent = `Символів: ${val.length}`;
@@ -1733,6 +1884,7 @@
       updateEditorUI();
       updateCursorPos();
       updateSnippetButtonState();
+      recordHistory(false);
     });
 
     document.addEventListener('keydown', (e) => {
@@ -1752,17 +1904,37 @@
     });
 
     codeInput.addEventListener('keydown', (e) => {
+      if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+        const key = e.key.toLowerCase();
+        if (key === 'z') {
+          e.preventDefault();
+          if (e.shiftKey) {
+            redoEditor();
+          } else {
+            undoEditor();
+          }
+          return;
+        }
+        if (key === 'y') {
+          e.preventDefault();
+          redoEditor();
+          return;
+        }
+      }
+
       if (e.key === 'Tab') {
         e.preventDefault();
+        recordHistory(true);
         const start = codeInput.selectionStart;
         const end = codeInput.selectionEnd;
         codeInput.value = codeInput.value.substring(0, start) + '  ' + codeInput.value.substring(end);
         codeInput.selectionStart = codeInput.selectionEnd = start + 2;
         updateEditorUI();
+        recordHistory(true);
       }
     });
 
-    /* При звичайній вставці (Ctrl+V) не стрибаємо в кінець тексту чи рядка */
+    /* При звичайній вставці (Ctrl+V) не стрибаємо в кінець і ведемо історію лише в undoStack */
     codeInput.addEventListener('paste', (e) => {
       const pastedText = (e.clipboardData || window.clipboardData).getData('text');
       if (pastedText === undefined) return;
@@ -1772,6 +1944,8 @@
       const end = codeInput.selectionEnd;
       const savedScrollTop = codeInput.scrollTop;
       const savedScrollLeft = codeInput.scrollLeft;
+
+      recordHistory(true);
 
       codeInput.value = codeInput.value.slice(0, start) + pastedText + codeInput.value.slice(end);
       codeInput.setSelectionRange(start, start);
@@ -1785,6 +1959,8 @@
       codeHighlight.scrollTop = savedScrollTop;
       codeHighlight.scrollLeft = savedScrollLeft;
       lineNumbers.scrollTop = savedScrollTop;
+
+      recordHistory(true);
     });
 
     /* ==========================================================================
@@ -1825,6 +2001,7 @@
       try {
         const text = await navigator.clipboard.readText();
         if (text) {
+          recordHistory(true);
           codeInput.value = text;
           const titleMatch = text.match(/<title>(.*?)<\/title>/i);
           if (titleMatch && titleMatch[1].trim()) {
@@ -1844,6 +2021,7 @@
           updateEditorUI();
           updateCursorPos();
           renderPreview();
+          recordHistory(true);
         }
       } catch (err) {
         alert('Браузер заблокував автоматичну вставку. Натисни в полі коду Ctrl+V.');
@@ -1855,25 +2033,18 @@
       saveIndicator.textContent = 'Скопійовано';
     });
 
-    document.getElementById('btnUndo').addEventListener('click', () => {
-      codeInput.focus({ preventScroll: true });
-      document.execCommand('undo');
-      updateEditorUI();
-    });
-
-    document.getElementById('btnRedo').addEventListener('click', () => {
-      codeInput.focus({ preventScroll: true });
-      document.execCommand('redo');
-      updateEditorUI();
-    });
+    btnUndo.addEventListener('click', undoEditor);
+    btnRedo.addEventListener('click', redoEditor);
 
     document.getElementById('btnClear').addEventListener('click', () => {
       if (confirm('Очистити все поле коду?')) {
+        recordHistory(true);
         codeInput.value = '';
         anchorLine = null;
         hideColorPopover();
         updateEditorUI();
         renderPreview();
+        recordHistory(true);
       }
     });
 
@@ -1924,10 +2095,12 @@
       if (!query) return;
       const selected = codeInput.value.substring(codeInput.selectionStart, codeInput.selectionEnd);
       if (selected.toLowerCase() === query.toLowerCase()) {
+        recordHistory(true);
         const start = codeInput.selectionStart;
         codeInput.value = codeInput.value.substring(0, start) + replacement + codeInput.value.substring(codeInput.selectionEnd);
         codeInput.setSelectionRange(start, start + replacement.length);
         updateEditorUI();
+        recordHistory(true);
       } else {
         runFindNext();
       }
@@ -1941,8 +2114,10 @@
       const regex = new RegExp(escaped, 'gi');
       const count = (codeInput.value.match(regex) || []).length;
       if (count > 0) {
-        codeInput.value = codeInput.value.replace(regex, replacement);
+        recordHistory(true);
+        codeInput.value = codeInput.value.replace(regex, () => replacement);
         updateEditorUI();
+        recordHistory(true);
         saveIndicator.textContent = `Замінено: ${count}`;
       } else {
         alert('Збігів для заміни не знайдено.');
@@ -1995,6 +2170,7 @@
 
     updateEditorUI();
     renderPreview();
+    recordHistory(true);
   </script>
 </body>
 </html>
